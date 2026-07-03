@@ -1,3 +1,9 @@
+> [!CAUTION]
+> This project has been abandoned because it creates too much work and the influence of the project is too small to make up for it.
+> If you need a maintained version, please reach out to me: EchterAlsFakeBS@proton.me (Business related only!) 
+
+
+
 <h1 align="center">Porngo API</h1> 
 
 <div align="center">

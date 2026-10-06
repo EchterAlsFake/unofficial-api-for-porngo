@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build>=0.9.18,<0.10.0"]
+requires = ["uv_build>=0.9.30"]
 build-backend = "uv_build"
 
 [project]
@@ -19,7 +19,6 @@ dependencies = [
 ]
 
 classifiers = [
-    "License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)",
     "Programming Language :: Python",
 ]
 

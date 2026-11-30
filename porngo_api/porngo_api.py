@@ -4,190 +4,195 @@ Licensed under LGPLv3
 
 If you have not received a license with this library, see: https://www.gnu.org/licenses/lgpl-3.0.en.html
 """
-try:
-    from modules.consts import *
-    from .modules.errors import *
 
-except (ModuleNotFoundError, ImportError):
-    from .modules.consts import *
-    from .modules.errors import *
-
-
-import os
+import asyncio
 import logging
-import traceback
-import threading
-
-from bs4 import BeautifulSoup
-from curl_cffi import Response
-from typing import Optional, Literal
+import re
 from functools import cached_property
-from base_api import BaseCore, setup_logger
-from base_api.modules.errors import NetworkingError, InvalidProxy, BotProtectionDetected, UnknownError, ResourceGone
+from threading import Event
+from urllib.parse import urljoin, urlsplit
+
+from base_api import BaseCore, DownloadConfigRAW, configure_app_logging
+from base_api.modules import errors
+from base_api.modules.logger import get_logger
+from base_api.modules.provider import prepare_download_config
+from bs4 import BeautifulSoup, Tag
+
+from .modules import errors as provider_errors
 
 try:
-    import lxml
+    import lxml  # noqa: F401
+except ImportError:
+    parser = "html.parser"
+else:
     parser = "lxml"
 
-except (ModuleNotFoundError, ImportError):
-    parser = "html.parser"
 
-
-async def get_html_content(core: BaseCore, url: str) -> str | None | dict:
-    # What should I do here?
+async def get_html_content(core: BaseCore, url: str) -> str:
     try:
-        content = await core.fetch(url)
-        if isinstance(content, str):
-            return content
+        return await core.fetch_text(url)
+    except errors.HTTPStatusError as error:
+        if error.status_code == 404:
+            raise provider_errors.NotFound(f"Server returned 404 for: {url}") from error
+        raise provider_errors.NetworkError(str(error)) from error
+    except errors.NetworkRequestError as error:
+        raise provider_errors.NetworkError(str(error)) from error
+    except errors.InvalidProxy as error:
+        raise provider_errors.ProxyError(str(error)) from error
+    except errors.BotProtectionDetected as error:
+        raise provider_errors.BotDetection(str(error)) from error
+    except errors.UnknownError as error:
+        raise provider_errors.UnknownNetworkError(str(error)) from error
 
-        if isinstance(content, Response):
-            if content.status_code == 404:
-                raise NotFound(f"Server returned 404 for: {url}")
 
-    except NetworkingError as e:
-        raise NetworkError(str(e)) from e
+class _ThreadStopEvent(asyncio.Event):
+    def __init__(self, event: Event):
+        super().__init__()
+        self._event = event
 
-    except InvalidProxy as e:
-        raise ProxyError(str(e)) from e
+    def is_set(self) -> bool:
+        return self._event.is_set()
 
-    except BotProtectionDetected as e:
-        raise BotDetection(str(e)) from e
-
-    except UnknownError as e:
-        raise UnknownNetworkError(str(e)) from e
+    async def wait(self) -> bool:
+        while not self.is_set():
+            await asyncio.sleep(0.1)
+        return True
 
 
 class Video:
     def __init__(self, url: str, core: BaseCore):
         self.url = url
+        self.resolved_url = url
         self.core = core
-        self.logger = setup_logger(name="Porngo API - [Video]", log_file=None, level=logging.ERROR)
-        self.html_content = None
-        self.metadata_containers: Optional[list] = None
+        self.logger = get_logger(__name__, self)
+        self.html_content: str | None = None
+        self.metadata_containers: list[Tag] = []
+        self._metadata_rows: dict[str, Tag] = {}
         self._soup: BeautifulSoup | None = None
 
     async def init(self):
-        if not self.html_content:
-            self.html_content = await get_html_content(core=self.core, url=self.url)
-            assert isinstance(self.html_content, str)
+        if self._soup is not None:
+            return self
 
-        self._soup = BeautifulSoup(self.html_content, parser)
-        self.metadata_containers = self.soup.find("div", class_="video-links").find_all("div", class_="video-links__row")
+        content = self.html_content or await get_html_content(self.core, self.url)
+        soup = BeautifulSoup(content, parser)
+        resolved_url = getattr(content, "url", self.url)
+        if not urlsplit(resolved_url).path.startswith("/videos/") or soup.select_one("h1.headline__title") is None:
+            raise provider_errors.NotFound(f"Video page not found: {self.url}")
+
+        self.metadata_containers = soup.select(".video-links .video-links__row")
+        for row in self.metadata_containers:
+            if label := row.select_one(".video-links__title"):
+                self._metadata_rows[label.get_text(strip=True).rstrip(":").casefold()] = row
+        self.html_content = content
+        self.resolved_url = resolved_url
+        self._soup = soup
         return self
 
     @property
     def soup(self) -> BeautifulSoup:
-        if not self._soup:
-            raise ValueError("You probably forgot to call: .init() ")
-
+        if self._soup is None:
+            raise ValueError("Call init() before reading video metadata.")
         return self._soup
 
-    def enable_logging(self, log_file: str | None = None, level=None, log_ip: str | None = None, log_port: int | None = None):
-        self.logger = setup_logger(name="Porngo API - [Video]", log_file=log_file, level=level, http_ip=log_ip, http_port=log_port)
+    def enable_logging(self, log_file=None, level=logging.ERROR, log_ip=None, log_port=None):
+        configure_app_logging(__name__, log_file, level or logging.ERROR, log_ip, log_port)
+
+    def _links(self, row_name: str) -> list[Tag]:
+        row = self._metadata_rows.get(row_name)
+        return row.select("a.video-links__link[href]") if row is not None else []
 
     @cached_property
     def title(self) -> str:
-        return self.soup.find("h1", class_="headline__title").text.strip()
+        return self.soup.select_one("h1.headline__title").get_text(strip=True)
 
     @cached_property
-    def views(self) -> str:
-        return self.soup.find("span", class_="video-info__text").text.strip()
-
-    @cached_property # TODO: Implement Pornstar support
-    def pornstars(self) -> list:
-        _pornstars = self.metadata_containers[1].find_all("a", class_="video-links__link")
-        urls = [a.get("href") for a in _pornstars]
-        return urls
+    def views(self) -> str | None:
+        node = self.soup.select_one(".video-info__text")
+        return node.get_text(strip=True) if node else None
 
     @cached_property
-    def categories(self) -> list:
-        _categories = self.metadata_containers[2].find_all("a", class_="video-links__link")
-        categories = [a.text for a in _categories]
-        return categories
+    def pornstars(self) -> list[str]:
+        return [link["href"] for link in self._links("pornstars")]
 
     @cached_property
-    def author(self) -> str:
-        return self.metadata_containers[3].find_all("span")[1].text.strip()
+    def categories(self) -> list[str]:
+        return [link.get_text(strip=True) for link in self._links("categories")]
 
     @cached_property
-    def thumbnail(self) -> str:
-        return self.soup.find("meta", property="og:image").get("content")
+    def author(self) -> str | None:
+        row = self._metadata_rows.get("added by")
+        node = row.select_one(".video-links__list") if row else None
+        return node.get_text(strip=True) if node else None
 
     @cached_property
-    def likes(self) -> str:
-        return self.soup.find_all("span", class_="rating__count")[0].text.strip()
+    def thumbnail(self) -> str | None:
+        node = self.soup.select_one('meta[property="og:image"][content]')
+        content = node["content"].strip() if node else ""
+        return urljoin(self.resolved_url, content) if content else None
 
     @cached_property
-    def dislikes(self) -> str:
-        return self.soup.find_all("span", class_="rating__count")[1].text.strip()
+    def likes(self) -> str | None:
+        counts = self.soup.select(".rating__count")
+        return counts[0].get_text(strip=True) if counts else None
 
     @cached_property
-    def direct_download_urls(self) -> list:
-        link_tags = self.metadata_containers[4].find_all("a", class_="video-links__link")
-        direct_download_urls = [a.get("href") for a in link_tags]
-
-        return direct_download_urls
+    def dislikes(self) -> str | None:
+        counts = self.soup.select(".rating__count")
+        return counts[1].get_text(strip=True) if len(counts) > 1 else None
 
     @cached_property
-    def video_qualities(self) -> list:
-        # This might not be perfectly accurate, but I just need this working for Porn Fetch, so this is fine
+    def _downloads(self) -> dict[int, str]:
+        downloads = {}
+        for link in self._links("download"):
+            quality = re.match(r"(\d+)p\b", link.get_text(strip=True), re.IGNORECASE)
+            url = urljoin(self.resolved_url, link["href"])
+            if quality and urlsplit(url).scheme in {"http", "https"}:
+                downloads.setdefault(int(quality[1]), url)
+        return downloads
 
-        if len(self.direct_download_urls) == 2:
-            qualities = [480, 720] # HD should include 480 and 720 as to my definitions of what "HD" is
+    @cached_property
+    def direct_download_urls(self) -> list[str]:
+        return list(self._downloads.values())
 
-        elif len(self.direct_download_urls) == 1:
-            qualities = [480] # SD should be like 480 idk
+    @cached_property
+    def video_qualities(self) -> list[int]:
+        return list(self._downloads)
 
-        else:
-            qualities = []
-
-        return qualities
-
-    async def download(self, quality: Literal["480p", "720p"] = "720p", path="./", callback=None, no_title=False,
-                 stop_event: threading.Event | None = None) -> bool:
-
-        if quality == "480p":
-            download_url = self.direct_download_urls[0]
-
-        elif quality == "720p":
-            try:
-                download_url = self.direct_download_urls[1]
-
-            except IndexError:
-                self.logger.error("The specified quality: 720p is not available, using 480 instead...")
-                download_url = self.direct_download_urls[0]
-
-        else:
-            self.logger.error("Invalid quality specified!")
+    async def download(self, quality: str = "720p", path="./", callback=None, no_title=False,
+                       stop_event: Event | asyncio.Event | None = None) -> bool:
+        match = re.fullmatch(r"(\d+)p", quality)
+        if match is None:
+            self.logger.error("Invalid quality: %s", quality)
             return False
 
-        if no_title is False:
-            path = os.path.join(path, f"{self.title}.mp4")
+        resolution = int(match[1])
+        if resolution == 720 and resolution not in self._downloads:
+            resolution = 480
+        url = self._downloads.get(resolution)
+        if url is None:
+            self.logger.error("Quality %s is unavailable for %s", quality, self.url)
+            return False
 
+        event = _ThreadStopEvent(stop_event) if isinstance(stop_event, Event) else stop_event
+        config = DownloadConfigRAW(quality=resolution, path=path, callback=callback,
+                                   no_title=no_title, stop_event=event)
         try:
-            await self.core.legacy_download(url=download_url, path=path, callback=callback, stop_event=stop_event)
-            return True
-
-        except Exception:
-            error = traceback.format_exc()
-            self.logger.error(error)
+            return await self.core.legacy_download(url, prepare_download_config(config, self.title))
+        except errors.DownloadCancelled:
+            return False
+        except errors.DownloadFailed:
+            self.logger.exception("Download failed for %s", self.url)
             return False
 
 
 class Client:
-    def __init__(self, core: BaseCore = BaseCore()):
-        self.core = core
-        self.core.initialize_session()
-        self.logger = setup_logger(name="Porngo API - [Client]", log_file=None, level=logging.ERROR)
+    def __init__(self, core: BaseCore | None = None):
+        self.core = core if core is not None else BaseCore()
+        self.logger = get_logger(__name__, self)
 
-    def enable_logging(self, log_file: str | None = None, level=None, log_ip: str | None = None, log_port: int | None = None):
-        self.logger = setup_logger(name="Porngo API - [Client]", log_file=log_file, level=level, http_ip=log_ip,
-                                   http_port=log_port)
+    def enable_logging(self, log_file=None, level=logging.ERROR, log_ip=None, log_port=None):
+        configure_app_logging(__name__, log_file, level or logging.ERROR, log_ip, log_port)
 
     async def get_video(self, url: str) -> Video:
-        """
-        :param url: (str) The video URL
-        :return: (Video) The video object
-        """
-        video = Video(url, core=self.core)
-        return await video.init()
+        return await Video(url, core=self.core).init()

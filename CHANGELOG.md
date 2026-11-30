@@ -1,3 +1,10 @@
+# 1.4.4 — 2026-11-30
+
+- Use the current shared network and RAW download APIs.
+- Read metadata by label so an omitted performer row leaves the other fields in place.
+- Read the resolutions from download labels and retain the 720p-to-480p fallback.
+- Handle missing videos and optional metadata without indexing errors.
+
 # 1.4.3
 
 Release 1.4.3
